@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import createFetchMock from 'vitest-fetch-mock'
+import { beforeEach, describe, expect, it } from 'vitest'
+import { fetchMock } from '../../../../../common/test-helpers/dependency-answers.js'
 import {
   AMEND,
   DELETED,
@@ -12,14 +12,27 @@ import {
 } from '../fulfilment-codec/index.js'
 import { fulfilmentToNotification } from '../mapper.js'
 import { isRecoverableBackendError } from '../errors.js'
+import { isErrorLogged } from '../../../../../common/helpers/logging/logged-error.js'
+import { withRequestIds } from '../../../../../common/helpers/request-context.js'
+import { BACKEND_REFUSAL_LOG_MESSAGE } from './http/send.js'
+import {
+  ECS_PLATFORM_FIELDS,
+  ecsLine,
+  recordCdpCheckedLines
+} from '../../../../../common/test-helpers/ecs-log-lines.js'
+import { TEST_ORGANISATION_ID } from '../../../../../../../test/setup-organisation-context.js'
 import { mapStatus, records } from './index.js'
 
-const fetchMocker = createFetchMock(vi)
-fetchMocker.enableMocks()
+fetchMock.enableMocks()
 
-// The adapter is manifest-agnostic — it moves an opaque fulfilment map over
-// HTTP — so the payloads here are literal maps keyed by obligation UUID
-// rather than assembled from a journey's answers.
+const SIGNED_IN_USER_ID = '2100010101'
+
+const asSignedInUser = (run) =>
+  withRequestIds(
+    { organisationId: TEST_ORGANISATION_ID, userId: SIGNED_IN_USER_ID },
+    run
+  )
+
 const SCALAR_FIELD_ID = '40a5f607-1829-4c3d-8abc-06d7e8f9a0b2'
 const ITEM_COUNT_ID = '41f60718-192a-4d4e-8bcd-17e8f9a0b1c3'
 
@@ -59,11 +72,15 @@ const canonical = ({
 
 const jsonOf = (request) => request.clone().json()
 
-describe('real records adapter — canonical fulfilment boundary', () => {
-  beforeEach(() => {
-    fetchMocker.resetMocks()
-  })
+const SERVICE_UNAVAILABLE = 'Service Unavailable'
 
+const ecsLog = recordCdpCheckedLines()
+
+beforeEach(() => {
+  fetchMock.resetMocks()
+})
+
+describe('real records adapter — canonical fulfilment boundary', () => {
   it('Should map every backend lifecycle status and reject contract drift', () => {
     expect(mapStatus('DRAFT')).toBe(DRAFT)
     expect(mapStatus('SUBMITTED')).toBe(SUBMITTED)
@@ -75,11 +92,11 @@ describe('real records adapter — canonical fulfilment boundary', () => {
   })
 
   it('Should create a notification via POST /notifications with an empty fulfilments payload', async () => {
-    fetchMocker.mockResponse(JSON.stringify(canonical()), { status: 200 })
+    fetchMock.mockResponse(JSON.stringify(canonical()), { status: 200 })
 
     const created = await records.create()
 
-    const requests = fetchMocker.requests()
+    const requests = fetchMock.requests()
     expect(requests.map(({ method, url }) => ({ method, url }))).toEqual([
       { method: 'POST', url: notificationsUrl }
     ])
@@ -97,20 +114,20 @@ describe('real records adapter — canonical fulfilment boundary', () => {
   })
 
   it('Should include actor in the create request body when provided', async () => {
-    fetchMocker.mockResponse(JSON.stringify(canonical()), { status: 200 })
+    fetchMock.mockResponse(JSON.stringify(canonical()), { status: 200 })
 
     await records.create(actor)
 
-    expect(await jsonOf(fetchMocker.requests()[0])).toEqual({
+    expect(await jsonOf(fetchMock.requests()[0])).toEqual({
       notification: { fulfilments: [] },
       actor
     })
   })
 
   it('Should classify the adapter fetch failure shape, but not programming errors, as recoverable', async () => {
-    fetchMocker.mockResponse('Unavailable', {
+    fetchMock.mockResponse('Unavailable', {
       status: 503,
-      statusText: 'Service Unavailable'
+      statusText: SERVICE_UNAVAILABLE
     })
 
     let surfaced
@@ -123,7 +140,7 @@ describe('real records adapter — canonical fulfilment boundary', () => {
     expect(surfaced).toMatchObject({
       name: 'BackendRequestError',
       status: 503,
-      statusText: 'Service Unavailable'
+      statusText: SERVICE_UNAVAILABLE
     })
     expect(isRecoverableBackendError(surfaced)).toBe(true)
     expect(isRecoverableBackendError(new Error('plain failure'))).toBe(false)
@@ -140,42 +157,178 @@ describe('real records adapter — canonical fulfilment boundary', () => {
         records: [{ fulfilmentId: 'entry0', value: 5 }]
       }
     ]
-    fetchMocker.mockResponse(
-      JSON.stringify(canonical({ fulfilments: encoded }))
-    )
+    fetchMock.mockResponse(JSON.stringify(canonical({ fulfilments: encoded })))
 
     const loaded = await records.load({ journeyId })
 
-    const [request] = fetchMocker.requests()
+    const [request] = fetchMock.requests()
     expect(request.url).toBe(`${notificationsUrl}/${journeyId}/fulfilments`)
     expect(request.method).toBe('GET')
     expect(loaded.fulfilment).toEqual(decodePersistedFulfilment(encoded))
-    // Load path fires exactly one request — the fulfilments GET — and no other
-    // notifications endpoints (writes, list, transitions, etc.).
-    expect(fetchMocker.requests()).toHaveLength(1)
+    expect(fetchMock.requests()).toHaveLength(1)
   })
 
-  it('Should return undefined when the fulfilment GET returns 404', async () => {
-    fetchMocker.mockResponse('Not Found', { status: 404 })
+  it.each([
+    [404, 'Not Found'],
+    [403, 'Forbidden']
+  ])(
+    'Should return undefined when the fulfilment GET returns %s',
+    async (status) => {
+      fetchMock.mockResponse('Refused', { status })
+
+      const loaded = await records.load({ journeyId })
+
+      const [request] = fetchMock.requests()
+      expect(request.url).toBe(`${notificationsUrl}/${journeyId}/fulfilments`)
+      expect(request.method).toBe('GET')
+      expect(loaded).toBeUndefined()
+    }
+  )
+
+  it('Should log one warn line with the journey as event.reference, the organisation as tenant.id, the user as user.id and the status as http.response.status_code, when the fulfilment GET returns 403', async () => {
+    fetchMock.mockResponse('Forbidden', { status: 403 })
+
+    const loaded = await asSignedInUser(() => records.load({ journeyId }))
+
+    expect(loaded).toBeUndefined()
+    expect(ecsLog.linesBesideExternalCalls()).toEqual([
+      {
+        ...ECS_PLATFORM_FIELDS,
+        'log.level': 'warn',
+        message: 'Backend refused fulfilment read',
+        tenant: { id: TEST_ORGANISATION_ID },
+        user: { id: SIGNED_IN_USER_ID },
+        http: { response: { status_code: 403 } },
+        event: { reference: journeyId }
+      }
+    ])
+  })
+
+  it('Should write no line beside the external call when the fulfilment GET returns 404', async () => {
+    fetchMock.mockResponse('Not Found', { status: 404 })
 
     const loaded = await records.load({ journeyId })
 
-    const [request] = fetchMocker.requests()
-    expect(request.url).toBe(`${notificationsUrl}/${journeyId}/fulfilments`)
-    expect(request.method).toBe('GET')
     expect(loaded).toBeUndefined()
+    expect(ecsLog.linesBesideExternalCalls()).toEqual([])
+  })
+})
+
+describe('real records adapter — backend refusals', () => {
+  it('Should log a refused write with its error, the journey as event.reference, the organisation as tenant.id, the signed-in user as user.id and the status as http.response.status_code', async () => {
+    fetchMock.mockResponse('Unavailable', {
+      status: 503,
+      statusText: SERVICE_UNAVAILABLE
+    })
+
+    await expect(
+      asSignedInUser(() =>
+        records.replaceFulfilment(journeyId, snapshotOf(), {
+          known: { journeyId, status: DRAFT, concurrencyToken: 0 }
+        })
+      )
+    ).rejects.toThrow()
+
+    expect(ecsLog.linesBesideExternalCalls()).toEqual([
+      ecsLine({
+        level: 'warn',
+        message: BACKEND_REFUSAL_LOG_MESSAGE,
+        fields: {
+          http: { response: { status_code: 503 } },
+          tenant: { id: TEST_ORGANISATION_ID },
+          user: { id: SIGNED_IN_USER_ID },
+          event: { reference: journeyId },
+          error: {
+            type: 'BackendRequestError',
+            message:
+              'plants-backend refused to replace notification: 503 Service Unavailable',
+            stack_trace: expect.stringMatching(/^BackendRequestError: /)
+          }
+        }
+      })
+    ])
+  })
+
+  it('Should reject a refused create marked as logged, and log it with its error and no event.reference', async () => {
+    fetchMock.mockResponse(JSON.stringify({ code: 'NOT_ALLOWED' }), {
+      status: 409,
+      statusText: 'Conflict'
+    })
+
+    const surfaced = await records.create().catch((error) => error)
+
+    expect(isErrorLogged(surfaced)).toBe(true)
+    expect(ecsLog.linesBesideExternalCalls()).toEqual([
+      {
+        ...ECS_PLATFORM_FIELDS,
+        'log.level': 'warn',
+        message: BACKEND_REFUSAL_LOG_MESSAGE,
+        http: { response: { status_code: 409 } },
+        tenant: { id: TEST_ORGANISATION_ID },
+        error: {
+          type: 'BackendRequestError',
+          message:
+            'plants-backend refused to create notification: 409 Conflict',
+          code: 'NOT_ALLOWED',
+          stack_trace: expect.stringMatching(/^BackendRequestError: /)
+        }
+      }
+    ])
+  })
+
+  it('Should reject a 409 submit whose body is not JSON marked as logged and without a code or cause, and log the unread refusal code with its status then the refusal, each with its error and the journey as event.reference', async () => {
+    fetchMock.mockResponse('Conflict', {
+      status: 409,
+      statusText: 'Conflict'
+    })
+
+    const surfaced = await asSignedInUser(() =>
+      records.submit(journeyId, actor)
+    ).catch((error) => error)
+
+    expect(surfaced).toMatchObject({ name: 'BackendRequestError', status: 409 })
+    expect(surfaced.code).toBeUndefined()
+    expect(surfaced.cause).toBeUndefined()
+    expect(isErrorLogged(surfaced)).toBe(true)
+    expect(ecsLog.linesBesideExternalCalls()).toEqual([
+      {
+        ...ECS_PLATFORM_FIELDS,
+        'log.level': 'warn',
+        message: 'Backend refusal code could not be read',
+        http: { response: { status_code: 409 } },
+        event: { reference: journeyId },
+        tenant: { id: TEST_ORGANISATION_ID },
+        user: { id: SIGNED_IN_USER_ID },
+        error: {
+          type: 'SyntaxError',
+          message: `Unexpected token 'C', "Conflict" is not valid JSON`,
+          stack_trace: expect.stringMatching(/^SyntaxError: /)
+        }
+      },
+      {
+        ...ECS_PLATFORM_FIELDS,
+        'log.level': 'warn',
+        message: BACKEND_REFUSAL_LOG_MESSAGE,
+        http: { response: { status_code: 409 } },
+        tenant: { id: TEST_ORGANISATION_ID },
+        user: { id: SIGNED_IN_USER_ID },
+        event: { reference: journeyId },
+        error: {
+          type: 'BackendRequestError',
+          message:
+            'plants-backend refused to submit notification: 409 Conflict',
+          stack_trace: expect.stringMatching(/^BackendRequestError: /)
+        }
+      }
+    ])
   })
 })
 
 describe('real records adapter — fulfilment writes', () => {
-  beforeEach(() => {
-    fetchMocker.resetMocks()
-  })
-
   it('Should PUT the notification in a single call carrying both notification-shape fields and the fulfilments payload', async () => {
     const snapshot = snapshotOf()
     const encoded = encodeEvaluatorFulfilments(snapshot)
-    fetchMocker.mockResponse(
+    fetchMock.mockResponse(
       JSON.stringify(canonical({ fulfilments: encoded })),
       { status: 200 }
     )
@@ -184,7 +337,7 @@ describe('real records adapter — fulfilment writes', () => {
       known: { journeyId, status: DRAFT, concurrencyToken: 3 }
     })
 
-    const requests = fetchMocker.requests()
+    const requests = fetchMock.requests()
     expect(requests.map(({ method, url }) => ({ method, url }))).toEqual([
       { method: 'PUT', url: `${notificationsUrl}/${journeyId}` }
     ])
@@ -200,7 +353,7 @@ describe('real records adapter — fulfilment writes', () => {
   })
 
   it('Should throw when the notification PUT returns a non-ok status', async () => {
-    fetchMocker.mockResponse('Server Error', {
+    fetchMock.mockResponse('Server Error', {
       status: 500,
       statusText: 'Internal Server Error'
     })
@@ -218,7 +371,7 @@ describe('real records adapter — fulfilment writes', () => {
   it('Should include actor on the notification PUT when provided', async () => {
     const snapshot = snapshotOf()
     const encoded = encodeEvaluatorFulfilments(snapshot)
-    fetchMocker.mockResponse(
+    fetchMock.mockResponse(
       JSON.stringify(canonical({ fulfilments: encoded })),
       { status: 200 }
     )
@@ -228,7 +381,7 @@ describe('real records adapter — fulfilment writes', () => {
       actor
     })
 
-    expect(await jsonOf(fetchMocker.requests()[0])).toEqual({
+    expect(await jsonOf(fetchMock.requests()[0])).toEqual({
       notification: {
         referenceNumber: journeyId,
         ...fulfilmentToNotification(snapshot, journeyId),
@@ -251,17 +404,13 @@ describe('real records adapter — fulfilment writes', () => {
         }
       )
     ).rejects.toThrow(`is ${label} — writes blocked`)
-    expect(fetchMocker.requests()).toEqual([])
+    expect(fetchMock.requests()).toEqual([])
   })
 })
 
 describe('real records adapter — lifecycle and list', () => {
-  beforeEach(() => {
-    fetchMocker.resetMocks()
-  })
-
   it('Should POST every lifecycle transition to the notifications endpoint', async () => {
-    fetchMocker.mockResponses(
+    fetchMock.mockResponses(
       [
         JSON.stringify(
           canonical({
@@ -288,11 +437,11 @@ describe('real records adapter — lifecycle and list', () => {
       ]
     )
 
-    const submitted = await records.finalise(journeyId, actor)
+    const submitted = await records.submit(journeyId, actor)
     const amended = await records.amend(journeyId, actor)
     const restored = await records.cancelAmend(journeyId, actor)
 
-    const requests = fetchMocker.requests()
+    const requests = fetchMock.requests()
     expect(requests.map(({ method, url }) => ({ method, url }))).toEqual([
       { method: 'POST', url: `${notificationsUrl}/${journeyId}/submit` },
       { method: 'POST', url: `${notificationsUrl}/${journeyId}/amend` },
@@ -311,7 +460,7 @@ describe('real records adapter — lifecycle and list', () => {
 
   it('Should copy with the source concurrencyToken as a query parameter (WYSIWYG guarantee)', async () => {
     const copiedJourneyId = 'REFERENCE-0002'
-    fetchMocker.mockResponse(
+    fetchMock.mockResponse(
       JSON.stringify(
         canonical({ referenceNumber: copiedJourneyId, status: 'DRAFT' })
       ),
@@ -320,7 +469,7 @@ describe('real records adapter — lifecycle and list', () => {
 
     const copied = await records.copy(journeyId, 7, actor)
 
-    const [request] = fetchMocker.requests()
+    const [request] = fetchMock.requests()
     expect(request.url).toBe(
       `${notificationsUrl}/${journeyId}/copy?concurrencyToken=7`
     )
@@ -334,13 +483,13 @@ describe('real records adapter — lifecycle and list', () => {
   })
 
   it('Should POST soft-delete with the actor as the body', async () => {
-    fetchMocker.mockResponse(JSON.stringify(canonical({ status: 'DELETED' })), {
+    fetchMock.mockResponse(JSON.stringify(canonical({ status: 'DELETED' })), {
       status: 200
     })
 
     const deleted = await records.softDelete(journeyId, actor)
 
-    const requests = fetchMocker.requests()
+    const requests = fetchMock.requests()
     expect(requests.map(({ method, url }) => ({ method, url }))).toEqual([
       { method: 'POST', url: `${notificationsUrl}/${journeyId}/soft-delete` }
     ])
@@ -350,7 +499,7 @@ describe('real records adapter — lifecycle and list', () => {
   })
 
   it('Should throw when the notifications list request returns a non-ok status', async () => {
-    fetchMocker.mockResponse('Server Error', {
+    fetchMock.mockResponse('Server Error', {
       status: 500,
       statusText: 'Internal Server Error'
     })
@@ -364,7 +513,7 @@ describe('real records adapter — lifecycle and list', () => {
   })
 
   it('Should pass an exact reference filter on the notifications list request', async () => {
-    fetchMocker.mockResponse(
+    fetchMock.mockResponse(
       JSON.stringify({
         page: 1,
         size: 20,
@@ -377,19 +526,18 @@ describe('real records adapter — lifecycle and list', () => {
     await records.list({
       page: 1,
       sort: 'createdAt,asc',
-      referenceNumber: journeyId,
-      organisationId: '5900002'
+      referenceNumber: journeyId
     })
 
-    const [request] = fetchMocker.requests()
+    const [request] = fetchMock.requests()
     expect(request.url).toBe(
-      `${notificationsUrl}?page=1&sort=createdAt,asc&referenceNumber=${journeyId}`
+      `${notificationsUrl}?page=1&sort=createdAt%2Casc&referenceNumber=${journeyId}`
     )
     expect(request.method).toBe('GET')
   })
 
   it('Should carry the submission timestamp of a submitted list row', async () => {
-    fetchMocker.mockResponse(
+    fetchMock.mockResponse(
       JSON.stringify({
         page: 1,
         size: 20,
@@ -401,7 +549,7 @@ describe('real records adapter — lifecycle and list', () => {
       })
     )
 
-    const listed = await records.list({ page: 1, organisationId: '5900002' })
+    const listed = await records.list({ page: 1 })
 
     expect(listed.rows[0]).toMatchObject({
       journeyId,
@@ -409,26 +557,5 @@ describe('real records adapter — lifecycle and list', () => {
       createdAt,
       submittedAt: submittedTimestamp
     })
-  })
-
-  it("Should not send the reader's organisation to the backend", async () => {
-    // The backend stores parties as they are and hands them back the same way.
-    // The organisation is the address book's business, and the address book is
-    // called from here — sending it on the notifications read would be handing
-    // the backend an identity it has nothing to do with.
-    fetchMocker.mockResponse(
-      JSON.stringify({
-        page: 1,
-        size: 20,
-        totalElements: 0,
-        totalPages: 0,
-        content: []
-      })
-    )
-
-    await records.list({ page: 1, organisationId: '5900002' })
-
-    const [request] = fetchMocker.requests()
-    expect(request.headers.get('Trade-Imports-Organisation-Id')).toBeNull()
   })
 })

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 
 import { config } from '../../config.js'
 import { createLogger } from '../../../server/common/helpers/logging/logger.js'
+import { tenantFields } from '../../../server/common/helpers/logging/log-fields.js'
 import {
   dashboardPath,
   inDashboardSection
@@ -12,6 +13,9 @@ import {
   setIdForPath,
   withSetContext
 } from '../../../server/app/shared/set-context.js'
+import { buildInsFrontendUrl } from '../../../server/common/helpers/ins-frontend-url.js'
+import { countSessionResolution } from '../../../server/common/helpers/call-counts/call-counts.js'
+import { pageMaturityContext } from '../../../server/app/page-maturity/page-maturity.js'
 
 const logger = createLogger()
 const assetPath = config.get('assetPath')
@@ -22,46 +26,38 @@ const manifestPath = path.join(
 
 let webpackManifest
 
-/**
- * Which service-navigation item the current request sits under, so the layout
- * can mark it active. Section-wide, not page-wide: every notification page is
- * inside the dashboard's section of the service, which is why the answer for
- * `/notifications/123/origin` is still `dashboard`.
- *
- * @param {string} [requestPath] - the request path.
- * @returns {string|null} the id of the active navigation item, or null when the
- * request is under none of them.
- */
 export function activeNavigationItem(requestPath = '') {
-  // Asking `inDashboardSection` there would throw for want of a set.
   if (!hasSetContext()) {
     return null
   }
   return inDashboardSection(requestPath) ? 'dashboard' : null
 }
 
-const insAddressBookUrl = () =>
-  `${config.get('tradeImportsInsFrontend.baseUrl').replace(/\/$/, '')}/address-book`
+const resolveSession = (request, sessionId) => {
+  countSessionResolution(request)
+  return request.server.app.cache.get(sessionId)
+}
+
+const insAddressBookUrl = () => buildInsFrontendUrl('/address-book')
 
 async function context(request) {
   if (!webpackManifest) {
     try {
       webpackManifest = JSON.parse(readFileSync(manifestPath, 'utf-8'))
-    } catch (error) {
-      logger.error(`Webpack ${path.basename(manifestPath)} not found`)
+    } catch (err) {
+      logger.error(
+        {
+          err,
+          ...tenantFields({ manifestPath })
+        },
+        'Webpack manifest could not be read'
+      )
     }
   }
 
-  // If the user is authenticated, add the user's details to the view context
-  // This allows the view to display the user's session details and the ability to conditionally render content
   const sessionId = request.auth?.credentials?.sessionId
-  const authData = sessionId
-    ? await request.server.app.cache.get(sessionId)
-    : null
+  const authData = sessionId ? await resolveSession(request, sessionId) : null
 
-  // Resolved from the path, not from an ambient context: the view is marshalled
-  // after the handler has returned, so a set's own `enterWith` may already have
-  // gone by the time this global context is built.
   const setId = setIdForPath(request.path)
 
   return {
@@ -70,9 +66,6 @@ async function context(request) {
     serviceUrl: '/',
     authEnabled: config.get('auth.enabled'),
     staleActionRejected: request.query?.staleAction === '1',
-    // The chrome's home link for every rendered page, so a view built without
-    // kit.base() still links back into its own set. kit.base() supplies the
-    // same key, and a view's own context wins.
     homeUrl: setId ? withSetContext(setId, dashboardPath) : '/',
     activeNavigationItem: setId
       ? withSetContext(setId, () => activeNavigationItem(request.path))
@@ -90,7 +83,8 @@ async function context(request) {
     getAssetPath(asset) {
       const webpackAssetPath = webpackManifest?.[asset]
       return `${assetPath}/${webpackAssetPath ?? asset}`
-    }
+    },
+    ...pageMaturityContext(request)
   }
 }
 

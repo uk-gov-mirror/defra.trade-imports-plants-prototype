@@ -1,15 +1,12 @@
-import { addDays, addMonths, isValid, parse } from 'date-fns'
+import { format, isValid, parse } from 'date-fns'
 
-// Every Date here is midnight UTC, whatever the process timezone: the app runs
-// UTC, vitest forces TZ=UTC, but the Playwright drivers run on the developer's
-// clock, and a helper that quietly meant something different there would be
-// worse than useless. date-fns `addDays`/`addMonths` preserve wall-clock time,
-// so they hold that invariant and bring month-end clamping with them.
-// `startOfDay` and `format` do NOT — both normalise to local — so day starts
-// and formatting are done through the UTC accessors instead.
+import { SERVICE_TIME_ZONE } from './service-time-zone.js'
+
 const DATE_TEXT_FORMAT = 'd/M/yyyy'
 const DATE_TEXT_SHAPE = /^\d{1,2}\/\d{1,2}\/\d{4}$/
 const MONTHS_IN_YEAR = 12
+
+export { SERVICE_TIME_ZONE }
 
 /**
  * @param {number} year
@@ -68,17 +65,34 @@ export const startOfDayInZone = (date, timeZone) => {
  * @param {number} days - May be negative.
  * @returns {Date} Midnight UTC, `days` whole days away.
  */
-export const addUtcDays = (date, days) => addDays(startOfUtcDay(date), days)
+export const addUtcDays = (date, days) =>
+  new Date(
+    Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate() + days
+    )
+  )
+
+const daysInUtcMonth = (year, monthIndex) =>
+  new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate()
 
 /**
- * `addMonths` clamps to the last day of the target month, so 31 August plus six
- * months is 28 February rather than the 3 March plain rollover would give.
+ * Clamps to the last day of the target month, so 31 August plus six months is
+ * 28 February.
  * @param {Date} date
  * @param {number} months - May be negative.
  * @returns {Date} Midnight UTC in the target month.
  */
-export const addUtcMonths = (date, months) =>
-  addMonths(startOfUtcDay(date), months)
+export const addUtcMonths = (date, months) => {
+  const firstOfTarget = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + months, 1)
+  )
+  const year = firstOfTarget.getUTCFullYear()
+  const monthIndex = firstOfTarget.getUTCMonth()
+  const day = Math.min(date.getUTCDate(), daysInUtcMonth(year, monthIndex))
+  return new Date(Date.UTC(year, monthIndex, day))
+}
 
 /**
  * @param {string} raw - A `d/m/yyyy` or `dd/mm/yyyy` value, four-digit year.
@@ -86,14 +100,10 @@ export const addUtcMonths = (date, months) =>
  */
 export const parseDateText = (raw) => {
   const text = String(raw ?? '').trim()
-  // date-fns reads `yyyy` as one to four digits, so without this guard
-  // `27/3/26` parses as the year 26 and slips under a `max` bound.
   if (!DATE_TEXT_SHAPE.test(text)) {
     return null
   }
   const parsed = parse(text, DATE_TEXT_FORMAT, new Date())
-  // `parse` returns a local-time Date; the calendar day it names is what
-  // matters, so it is re-anchored at midnight UTC.
   return isValid(parsed)
     ? new Date(
         Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate())
@@ -102,9 +112,62 @@ export const parseDateText = (raw) => {
 }
 
 /**
- * The shape the MoJ date picker itself writes back when `leadingZeros` is unset.
  * @param {Date} date
  * @returns {string} `d/m/yyyy`, no leading zeros.
  */
 export const formatDateText = (date) =>
   `${date.getUTCDate()}/${date.getUTCMonth() + 1}/${date.getUTCFullYear()}`
+
+/**
+ * @param {{day?: number|string, month?: number|string, year?: number|string}} [parts]
+ * @returns {string|undefined} `YYYY-MM-DD` written straight from the parts,
+ * with no time and no offset, or undefined when any part is missing or blank.
+ */
+export const isoDateFromDateParts = (parts) => {
+  const yearDigits = 4
+  const monthDigits = 2
+  const dayDigits = 2
+  const { day, month, year } = parts ?? {}
+  const [dd, mm, yyyy] = [day, month, year].map((part) =>
+    String(part ?? '').trim()
+  )
+  if (dd === '' || mm === '' || yyyy === '') {
+    return undefined
+  }
+  return `${yyyy.padStart(yearDigits, '0')}-${mm.padStart(monthDigits, '0')}-${dd.padStart(dayDigits, '0')}`
+}
+
+const DISPLAY_DATE_FORMAT = 'd MMM yyyy'
+const LONG_DATE_FORMAT = 'd MMMM yyyy'
+
+const formatUtcComponents = (date, pattern = DISPLAY_DATE_FORMAT) =>
+  format(
+    new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+    pattern
+  )
+
+/**
+ * Renders a calendar date, read off its UTC components through no zone.
+ * @param {Date} date - A `Date` whose UTC components are the day.
+ * @returns {string} e.g. `21 Jul 2026` for the calendar date `2026-07-21`.
+ */
+export const formatCalendarDate = (date) => formatUtcComponents(date)
+
+/**
+ * Renders the day a moment fell on in {@link SERVICE_TIME_ZONE}, with no time.
+ * @param {Date} date
+ * @returns {string} e.g. `11 Sep 2026` for `2026-09-10T23:35:39.455Z`.
+ */
+export const formatMomentAsDay = (date) =>
+  formatUtcComponents(startOfDayInZone(date, SERVICE_TIME_ZONE))
+
+/**
+ * Like {@link formatMomentAsDay}, with the month written out in full.
+ * @param {Date} date
+ * @returns {string} e.g. `11 September 2026` for `2026-09-10T23:35:39.455Z`.
+ */
+export const formatMomentAsLongDay = (date) =>
+  formatUtcComponents(
+    startOfDayInZone(date, SERVICE_TIME_ZONE),
+    LONG_DATE_FORMAT
+  )
